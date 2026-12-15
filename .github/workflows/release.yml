@@ -23,7 +23,11 @@ env:
   # This is the digest of the devkitpro/devkitarm:latest multi-architecture
   # index, so the runner resolves it to the image for its own platform. It is
   # what the released binaries were built with: bump it deliberately and
-  # record the change; see docs/releasing.md.
+  # record the change; see docs/releasing.md. Keep in sync with the image
+  # pinned in 3dst.toml [container].
+  # Local builds use `3dst dkp` via build.sh; this workflow has neither
+  # `3dst` nor `uv`, so it takes the deprecated docker fallback — see
+  # header of tools/docker-build.sh for the swap-back procedure.
   DKP_IMAGE: devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5
 
 jobs:

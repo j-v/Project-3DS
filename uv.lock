@@ -1,0 +1,32 @@
+version = 1
+revision = 3
+requires-python = ">=3.11"
+
+[[package]]
+name = "project-3ds"
+version = "0.0.0"
+source = { virtual = "." }
+
+[package.dev-dependencies]
+dev = [
+    { name = "threeds-tools" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "threeds-tools", editable = "../../2026-12-09-3ds-tools" }]
+
+[[package]]
+name = "threeds-tools"
+version = "0.3.0"
+source = { editable = "../../2026-12-09-3ds-tools" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pyftpdlib", specifier = ">=2.0" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.5" },
+]

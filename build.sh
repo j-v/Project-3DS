@@ -2,26 +2,51 @@
 #
 # Builds the project, runs the tests, or packages the installable CIA.
 #
-# The build runs inside the devkitPro container, so that the toolchain only
-# has to be set up once. The workspace is mounted into the container, which
-# means that every object file, every converted texture and the finished
-# binary end up on the disk of the host, and that the writable layer of the
-# container is thrown away when it exits.
+# The build runs inside the devkitPro container via `3dst dkp`, so that the
+# toolchain only has to be set up once. The workspace is mounted into the
+# container, which means that every object file, every converted texture and
+# the finished binary end up on the disk of the host, and that the writable
+# layer of the container is thrown away when it exits. Image, mounts and
+# environment forwarding come from the [container] section of 3dst.toml
+# (this script and tools/ are remounted read-only inside the container).
 #
-# The container has no tool that can write a CIA, so makerom runs on the host:
-# it only needs the ELF and the metadata that the container has just built.
-#
-# The workspace is writable so that the build output lands on the host, but
-# everything that the host executes afterwards (this script and tools/) is
-# mounted read-only, so a compromised image cannot plant code that runs
-# outside the container. makerom is cached outside the checkout for the same
-# reason.
+# The container has no tool that can write a CIA, so makerom runs on the host
+# (`3dst dkp makerom`: pinned, checksum-verified, cached outside the
+# checkout): it only needs the ELF and the metadata the container just built.
 
 set -e
 
-IMAGE="${DKP_IMAGE:-devkitpro/devkitarm:latest}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 TARGET="${TARGET:-project-3ds}"
+
+# `3dst` comes from this project's uv environment first (pyproject.toml
+# declares threeds-tools, so `uv run` syncs the editable sibling checkout
+# and provides the entry point — the version the project locks, not
+# whatever happens to be installed globally). A `3dst` on PATH is the
+# fallback when uv is unavailable or the project env is not synced.
+# Places with neither (CI, until threeds-tools is published) use the
+# deprecated manual docker fallback instead — see the check below.
+run_3dst() {
+    if command -v uv > /dev/null 2>&1 \
+        && { [ -x "$ROOT/.venv/bin/3dst" ] || ! command -v 3dst > /dev/null 2>&1; }; then
+        uv run --project "$ROOT" 3dst "$@"
+    else
+        3dst "$@"
+    fi
+}
+
+# `3dst dkp` runs make in the devkitPro container. DKP_IMAGE, if set, still
+# overrides the image configured in 3dst.toml [container]. The explicit
+# --config keeps the project root (mounts, read-only remounts, forwarded
+# env) correct no matter where this script is invoked from: 3dst otherwise
+# resolves 3dst.toml from the caller's working directory.
+dkp_make() {
+    if [ -n "${DKP_IMAGE:-}" ]; then
+        run_3dst dkp make --config "$ROOT/3dst.toml" --image "$DKP_IMAGE" -- "$@"
+    else
+        run_3dst dkp make --config "$ROOT/3dst.toml" -- "$@"
+    fi
+}
 
 # The version comes from the git tags. It is resolved on the host because the
 # devkitPro image does not necessarily have git, and then passed to make as
@@ -47,142 +72,27 @@ if [ "${1:-}" = "version" ]; then
     exit 0
 fi
 
-# makerom is pinned: the binary is downloaded once, checked against the
-# checksum below, and cached so that later builds work offline. The cache is
-# outside the checkout: a binary planted inside it by the build container
-# would be executed on the host
-MAKEROM_VERSION="0.19.0"
-
-makerom_cache_root() {
-    if [ -n "${MAKEROM_CACHE:-}" ]; then
-        echo "$MAKEROM_CACHE"
-    elif [ -n "${XDG_CACHE_HOME:-}" ]; then
-        echo "$XDG_CACHE_HOME/project-3ds"
-    else
-        echo "${HOME:-/tmp}/.cache/project-3ds"
-    fi
-}
-
-if ! command -v docker > /dev/null 2>&1; then
-    echo "docker is needed to build the project" >&2
-    exit 1
+if ! command -v 3dst > /dev/null 2>&1 && ! command -v uv > /dev/null 2>&1; then
+    # Deprecated fallback — see header of tools/docker-build.sh.
+    exec "$ROOT/tools/docker-build.sh" "$@"
 fi
 
-docker_workspace() {
-    docker run --rm \
-        --user "$(id -u):$(id -g)" \
-        --env HOME=/tmp \
-        --env APP_VERSION="$APP_VERSION" \
-        --cap-drop ALL \
-        --security-opt no-new-privileges \
-        --volume "$ROOT:/workspace" \
-        --volume "$ROOT/build.sh:/workspace/build.sh:ro" \
-        --volume "$ROOT/tools:/workspace/tools:ro" \
-        --workdir /workspace \
-        "$IMAGE" "$@"
-}
-
-docker_make() {
-    docker_workspace make "$@"
-}
-
-# The release binaries of makerom are named after the system they run on
-makerom_platform() {
-    case "$(uname -s):$(uname -m)" in
-        Darwin:arm64)   echo macos_arm64 ;;
-        Darwin:x86_64)  echo macos_x86_64 ;;
-        Linux:x86_64)   echo ubuntu_x86_64 ;;
-        Linux:amd64)    echo ubuntu_x86_64 ;;
-        *)              echo "" ;;
-    esac
-}
-
-makerom_checksum() {
-    case "$1" in
-        macos_arm64)   echo "ea222647bf362d1aa0d8b7570dc65e7968ce6b3d7b103e9cc815a99698d930e0" ;;
-        macos_x86_64)  echo "a52563e5549cd2dd84e9b8d1cb0d1fdf15ea9bd0f6241e2e178fe4e4bf3a9277" ;;
-        ubuntu_x86_64) echo "287b809dec064e0ad597e3d272c49ecb7eed41693d5ee6fef9d8a8aa24c2497e" ;;
-    esac
-}
-
-sha256_of() {
-    if command -v shasum > /dev/null 2>&1; then
-        shasum -a 256 "$1" | cut -d' ' -f1
-    elif command -v sha256sum > /dev/null 2>&1; then
-        sha256sum "$1" | cut -d' ' -f1
-    fi
-}
-
-extract_zip() {
-    if command -v unzip > /dev/null 2>&1; then
-        unzip -o -q "$1" -d "$2"
-    elif command -v python3 > /dev/null 2>&1; then
-        python3 -m zipfile -e "$1" "$2"
-    else
-        echo "unzip or python3 is needed to unpack makerom" >&2
-        exit 1
-    fi
-}
-
-# Prints the path of the makerom binary for this machine, downloading it into
-# the project's cache on the first run
-fetch_makerom() {
-    platform="$1"
-    cache="$(makerom_cache_root)/makerom-$MAKEROM_VERSION-$platform"
-    binary="$cache/makerom"
-
-    if [ -x "$binary" ]; then
-        echo "$binary"
-        return
-    fi
-
-    mkdir -p "$cache"
-    archive="$cache/makerom.zip"
-    url="https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v$MAKEROM_VERSION/makerom-v$MAKEROM_VERSION-$platform.zip"
-
-    echo "Downloading makerom $MAKEROM_VERSION" >&2
-    if command -v curl > /dev/null 2>&1; then
-        curl -fsSL -o "$archive" "$url"
-    elif command -v wget > /dev/null 2>&1; then
-        wget -q -O "$archive" "$url"
-    else
-        echo "curl or wget is needed to download makerom" >&2
-        exit 1
-    fi
-
-    expected="$(makerom_checksum "$platform")"
-    actual="$(sha256_of "$archive")"
-    if [ -z "$actual" ]; then
-        echo "no sha256 tool is available to check makerom" >&2
-        rm -f "$archive"
-        exit 1
-    fi
-    if [ "$actual" != "$expected" ]; then
-        echo "makerom has the wrong checksum: expected $expected, got $actual" >&2
-        rm -f "$archive"
-        exit 1
-    fi
-
-    extract_zip "$archive" "$cache"
-    rm -f "$archive"
-    chmod +x "$binary"
-
-    echo "$binary"
-}
+# Pull (or confirm) the configured image up front, with a clear error.
+if [ -n "${DKP_IMAGE:-}" ]; then
+    run_3dst dkp pull --config "$ROOT/3dst.toml" --image "$DKP_IMAGE" >/dev/null || exit 1
+else
+    run_3dst dkp pull --config "$ROOT/3dst.toml" >/dev/null || exit 1
+fi
 
 build_cia() {
-    platform="$(makerom_platform)"
-    if [ -z "$platform" ]; then
-        echo "makerom has no binary for $(uname -s) $(uname -m)" >&2
-        exit 1
-    fi
-
     if [ ! -f "$ROOT/$TARGET.elf" ] || [ ! -f "$ROOT/$TARGET.smdh" ]; then
         echo "$TARGET.elf and $TARGET.smdh are needed to build the CIA" >&2
         exit 1
     fi
 
-    makerom="$(fetch_makerom "$platform")"
+    # Pinned host-native makerom from the 3dst tool cache (fetched once,
+    # checksum-verified; progress goes to stderr, stdout is the path).
+    makerom="$(run_3dst dkp makerom --print-path)" || exit 1
 
     # The Home Menu draws the top screen from a banner, but the package is
     # valid without one. assets/banner.bnr is used unless BANNER points at
@@ -198,7 +108,7 @@ build_cia() {
         set --
     fi
 
-    echo "Packaging $TARGET.cia with makerom $MAKEROM_VERSION"
+    echo "Packaging $TARGET.cia"
     "$makerom" -f cia -target t -exefslogo \
         -o "$ROOT/$TARGET.cia" \
         -elf "$ROOT/$TARGET.elf" \
@@ -211,9 +121,8 @@ build_cia() {
 # tests/fixtures
 if [ "$1" = "test" ]; then
     shift
-    echo "Running the tests with $IMAGE"
-    docker_workspace \
-        make -f Makefile.tests BUILD=build-tests-container test "$@"
+    echo "Running the tests in the devkitPro container"
+    dkp_make -f Makefile.tests BUILD=build-tests-container test "$@"
     exit 0
 fi
 
@@ -221,12 +130,12 @@ fi
 # first and then packs the result
 if [ "$1" = "cia" ]; then
     shift
-    echo "Building with $IMAGE"
-    docker_make "$@"
+    echo "Building in the devkitPro container"
+    dkp_make "$@"
     build_cia
     exit 0
 fi
 
-echo "Building with $IMAGE"
+echo "Building in the devkitPro container"
 
-docker_make "$@"
+dkp_make "$@"

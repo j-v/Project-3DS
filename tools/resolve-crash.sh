@@ -5,7 +5,7 @@
 # The crash dumps of the homebrew launchers hold the address of the
 # instruction that crashed, and the address the module of the game was
 # loaded at. The difference is the offset into the program, which is what
-# this script looks up.
+# this script looks up (via `3dst dkp addr2line` in the devkitPro container).
 #
 #     ./tools/resolve-crash.sh 0x123456
 #     ./tools/resolve-crash.sh 0x123456 0x08000000
@@ -17,7 +17,6 @@ set -e
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ELF="${3:-$ROOT/project-3ds.elf}"
-IMAGE="${DKP_IMAGE:-devkitpro/devkitarm:latest}"
 
 if [ ! -f "$ELF" ]; then
     echo "$ELF is missing, build the project first" >&2
@@ -32,14 +31,26 @@ fi
 ADDRESS="$1"
 BASE="${2:-0}"
 
-# The offset of the instruction inside the program
-OFFSET=$(printf '0x%x' $(( $(printf '%d' "$ADDRESS") - $(printf '%d' "$BASE") )))
+echo "address $ADDRESS, base $BASE"
 
-echo "address $ADDRESS, base $BASE, offset $OFFSET"
+# 3dst comes from this project's uv environment first (pyproject.toml
+# declares threeds-tools; `uv sync` there once provisions it), with a
+# `3dst` on PATH as fallback when uv is unavailable or the project env is
+# not synced. --config pins the project root regardless of cwd.
+if ! command -v 3dst > /dev/null 2>&1 && ! command -v uv > /dev/null 2>&1; then
+    echo "3dst is needed to resolve crash addresses: install 3dst, or run 'uv sync' in $ROOT to use the project environment" >&2
+    exit 1
+fi
 
-exec docker run --rm --platform linux/arm64 \
-    --volume "$ROOT:/workspace" \
-    --volume "$(dirname "$ELF"):/elf" \
-    --workdir /workspace \
-    "$IMAGE" \
-    /opt/devkitpro/devkitARM/bin/arm-none-eabi-addr2line -f -C -i -e "/elf/$(basename "$ELF")" "$OFFSET"
+if [ -n "${DKP_IMAGE:-}" ]; then
+    set -- addr2line --config "$ROOT/3dst.toml" --image "$DKP_IMAGE" --elf "$ELF" "$ADDRESS" "$BASE"
+else
+    set -- addr2line --config "$ROOT/3dst.toml" --elf "$ELF" "$ADDRESS" "$BASE"
+fi
+
+if command -v uv > /dev/null 2>&1 \
+    && { [ -x "$ROOT/.venv/bin/3dst" ] || ! command -v 3dst > /dev/null 2>&1; }; then
+    exec uv run --project "$ROOT" 3dst dkp "$@"
+else
+    exec 3dst dkp "$@"
+fi

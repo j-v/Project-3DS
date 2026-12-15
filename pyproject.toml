@@ -1,0 +1,24 @@
+# Python tooling environment for tools/ (azahar harness scripts).
+# The C++ build does not use uv; this project exists so the python tools run
+# in a pinned interpreter with threeds-tools installed:
+#   uv sync && uv run python tools/azahar/run_smoke.py
+# threeds-tools is used from the sibling checkout (editable) for ease of
+# development. The private j-v/threeds-tools repo is the future source once
+# the pipeline switches back to it (see the commented source below).
+
+[project]
+name = "project-3ds"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = ["threeds-tools"]
+
+[tool.uv.sources]
+threeds-tools = { path = "../../2026-12-09-3ds-tools", editable = true }
+# Future: private git repo, pinned by revision:
+# threeds-tools = { git = "ssh://git@github.com/j-v/threeds-tools.git", rev = "2bdead6a329524157bc87c90082309ed586e6535" }
+
+[tool.uv]
+package = false

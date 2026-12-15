@@ -15,6 +15,7 @@
 
 #include "audio_engine.h"
 
+#include "core/audio_split.h"
 #include "platform.h"
 
 #include <3ds.h>
@@ -38,52 +39,6 @@ static LightEvent decodeEvent;
 /** Whether the decoding thread is still running. */
 static volatile bool decodeRunning = false;
 
-static inline int16_t clampSample(int32_t sample)
-{
-    if (sample < -32768)
-        return -32768;
-
-    if (sample > 32767)
-        return 32767;
-
-    return (int16_t)sample;
-}
-
-/**
- * Mixes a frame of any channel count down to stereo.
- *
- * The even channels are the left one and the odd channels are the right one,
- * so a quadraphonic file becomes front-left plus back-left and front-right
- * plus back-right.
- */
-static void downmix(int16_t *target, const int16_t *source, uint32_t frames, int channels)
-{
-    if (channels == 1)
-    {
-        for (uint32_t i = 0; i < frames; i++)
-            target[i * 2] = target[i * 2 + 1] = source[i];
-
-        return;
-    }
-
-    for (uint32_t i = 0; i < frames; i++)
-    {
-        int32_t left = 0;
-        int32_t right = 0;
-
-        for (int c = 0; c < channels; c++)
-        {
-            if (c & 1)
-                right += source[i * channels + c];
-            else
-                left += source[i * channels + c];
-        }
-
-        target[i * 2] = clampSample(left);
-        target[i * 2 + 1] = clampSample(right);
-    }
-}
-
 AudioEngine::AudioEngine()
 {
 }
@@ -99,31 +54,41 @@ bool AudioEngine::init()
     uint32_t bufferSize = bufferCapacityFrames * 2 * sizeof(int16_t);
 
     buffer = (int16_t *)linearAlloc(bufferSize * BufferCount);
+    vocalsBuffer = (int16_t *)linearAlloc(bufferSize * BufferCount);
     scratch = (int16_t *)linearAlloc(bufferCapacityFrames * MaxInputChannels * sizeof(int16_t));
 
-    if (!buffer || !scratch)
+    if (!buffer || !vocalsBuffer || !scratch)
     {
         if (buffer)
             linearFree(buffer);
+
+        if (vocalsBuffer)
+            linearFree(vocalsBuffer);
 
         if (scratch)
             linearFree(scratch);
 
         buffer = nullptr;
+        vocalsBuffer = nullptr;
         scratch = nullptr;
         ndspExit();
         return false;
     }
 
     memset(buffer, 0, bufferSize * BufferCount);
+    memset(vocalsBuffer, 0, bufferSize * BufferCount);
     memset(scratch, 0, bufferCapacityFrames * MaxInputChannels * sizeof(int16_t));
     memset(waveBufs, 0, sizeof(waveBufs));
+    memset(vocalsWaveBufs, 0, sizeof(vocalsWaveBufs));
 
     for (int i = 0; i < BufferCount; i++)
     {
         waveBufs[i].data_vaddr = buffer + i * bufferCapacityFrames * 2;
         waveBufs[i].nsamples = 0;
         waveBufs[i].status = NDSP_WBUF_DONE;
+        vocalsWaveBufs[i].data_vaddr = vocalsBuffer + i * bufferCapacityFrames * 2;
+        vocalsWaveBufs[i].nsamples = 0;
+        vocalsWaveBufs[i].status = NDSP_WBUF_DONE;
     }
 
     LightLock_Init(&lock);
@@ -147,8 +112,10 @@ bool AudioEngine::init()
         decodeRunning = false;
         lockReady = false;
         linearFree(buffer);
+        linearFree(vocalsBuffer);
         linearFree(scratch);
         buffer = nullptr;
+        vocalsBuffer = nullptr;
         scratch = nullptr;
         ndspExit();
         return false;
@@ -178,6 +145,12 @@ void AudioEngine::exit()
     {
         linearFree(scratch);
         scratch = nullptr;
+    }
+
+    if (vocalsBuffer)
+    {
+        linearFree(vocalsBuffer);
+        vocalsBuffer = nullptr;
     }
 
     if (buffer)
@@ -217,10 +190,24 @@ void AudioEngine::stopLocked()
             double maximumIntervalMs = (double)maxIntervalTicks * 1000.0 / (double)platform::TICK_RATE;
             double playedMs = startTick ?
                 (double)(svcGetSystemTick() - startTick) * 1000.0 / (double)platform::TICK_RATE : 0;
-            fprintf(log, "audio: %u fills, average %.1f ms, longest %.1f ms, "
+            unsigned dropped = (unsigned)ndspGetDroppedFrames();
+
+            // One line per channel, so a starved or idle channel is visible
+            // next to the one that is carrying the song
+            fprintf(log, "audio: ch0: %u fills, average %.1f ms, longest %.1f ms, "
                     "refill every %.1f ms (max %.1f), played %.1f ms, %u dropped frames\n",
                     (unsigned)fillCalls, averageMs, maximumMs, averageIntervalMs,
-                    maximumIntervalMs, playedMs, (unsigned)ndspGetDroppedFrames());
+                    maximumIntervalMs, playedMs, dropped);
+
+            if (vocalsFillCalls)
+                fprintf(log, "audio: ch1: %u fills, average %.1f ms, longest %.1f ms, "
+                        "refill every %.1f ms (max %.1f), played %.1f ms, %u dropped frames\n",
+                        (unsigned)vocalsFillCalls, averageMs, maximumMs, averageIntervalMs,
+                        maximumIntervalMs, playedMs, dropped);
+            else
+                fprintf(log, "audio: ch1: 0 fills, average 0.0 ms, longest 0.0 ms, "
+                        "refill every 0.0 ms (max 0.0), played 0.0 ms, 0 dropped frames\n");
+
             fclose(log);
         }
     }
@@ -228,6 +215,7 @@ void AudioEngine::stopLocked()
     fillTicks = 0;
     maxFillTicks = 0;
     fillCalls = 0;
+    vocalsFillCalls = 0;
     lastFillTick = 0;
     intervalTicks = 0;
     maxIntervalTicks = 0;
@@ -239,6 +227,7 @@ void AudioEngine::stopLocked()
     paused = false;
     preparedBuffers = 0;
     ndspChnReset(0);
+    ndspChnReset(1);
     closeFileLocked();
 }
 
@@ -246,10 +235,25 @@ void AudioEngine::setupChannelLocked()
 {
     // The DSP always plays stereo, no matter how many channels the file has
     ndspChnReset(0);
+    ndspChnReset(1);
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
-    ndspChnSetInterp(0, NDSP_INTERP_POLYPHASE);
-    ndspChnSetRate(0, sampleRate);
-    ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
+
+    for (int channel = 0; channel < 2; channel++)
+    {
+        ndspChnSetInterp(channel, NDSP_INTERP_POLYPHASE);
+        ndspChnSetRate(channel, sampleRate);
+        ndspChnSetFormat(channel, NDSP_FORMAT_STEREO_PCM16);
+    }
+
+    
+    float instrumentalMix[12] = { 0 };
+    float vocalsMix[12] = { 0 };
+
+    instrumentalMix[0] = instrumentalMix[1] = muteInstrumental ? 0.0f : 1.0f;
+    vocalsMix[0] = vocalsMix[1] = muteVocals ? 0.0f : 1.0f;
+
+    ndspChnSetMix(0, instrumentalMix);
+    ndspChnSetMix(1, vocalsMix);
 }
 
 bool AudioEngine::prepare(const std::string &path, int offsetMs)
@@ -283,7 +287,9 @@ bool AudioEngine::prepare(const std::string &path, int offsetMs)
 
     vorbis_info *info = ov_info(&file->vorbis, -1);
 
-    if (!info || info->rate <= 0 || info->channels < 1 || info->channels > MaxInputChannels)
+    // Only quadraphonic files and stereo fallbacks are supported; every
+    // other channel count is refused before any buffer is decoded
+    if (!info || info->rate <= 0 || (info->channels != 4 && info->channels != 2))
     {
         closeFileLocked();
         LightLock_Unlock(&lock);
@@ -292,6 +298,31 @@ bool AudioEngine::prepare(const std::string &path, int offsetMs)
 
     sampleRate = info->rate;
     inputChannels = info->channels;
+    dualChannel = (inputChannels == 4);
+
+    muteInstrumental = false;
+    muteVocals = false;
+
+#ifdef P3DS_DIAG
+    {
+        FILE *config = fopen("sdmc:/project-3ds-audio-test.cfg", "r");
+
+        if (config)
+        {
+            char line[64];
+
+            if (fgets(line, sizeof(line), config))
+            {
+                if (strstr(line, "mute=inst"))
+                    muteInstrumental = true;
+                else if (strstr(line, "mute=vox"))
+                    muteVocals = true;
+            }
+
+            fclose(config);
+        }
+    }
+#endif
 
     // A buffer lasts the same amount of time whatever the rate of the song is
     framesPerBuffer = (uint32_t)((uint64_t)sampleRate * BufferMilliseconds / 1000);
@@ -380,9 +411,18 @@ void AudioEngine::start()
     for (int i = 0; i < preparedBuffers; i++)
     {
         // The DSP must be able to read the decoded samples as soon as the
-        // buffer is queued, so the cache is written back first
+        // buffer is queued, so the caches are written back first. Both
+        // channels are then queued back to back, so the first pair of the
+        // song starts on the same DSP frame on both of them.
         DSP_FlushDataCache(waveBufs[i].data_pcm16, (size_t)waveBufs[i].nsamples * 2 * sizeof(int16_t));
+
+        if (dualChannel)
+            DSP_FlushDataCache(vocalsWaveBufs[i].data_pcm16, (size_t)vocalsWaveBufs[i].nsamples * 2 * sizeof(int16_t));
+
         ndspChnWaveBufAdd(0, &waveBufs[i]);
+
+        if (dualChannel)
+            ndspChnWaveBufAdd(1, &vocalsWaveBufs[i]);
     }
 
     preparedBuffers = 0;
@@ -406,7 +446,8 @@ bool AudioEngine::fillBuffer(int index)
     if (!file)
         return false;
 
-    int16_t *target = (int16_t *)waveBufs[index].data_vaddr;
+    int16_t *instrumental = (int16_t *)waveBufs[index].data_vaddr;
+    int16_t *vocals = dualChannel ? (int16_t *)vocalsWaveBufs[index].data_vaddr : nullptr;
     uint32_t done = 0;
 
 #ifdef P3DS_DIAG
@@ -420,7 +461,11 @@ bool AudioEngine::fillBuffer(int index)
         {
             uint32_t count = (framesPerBuffer - done) < silenceFrames ?
                              (framesPerBuffer - done) : (uint32_t)silenceFrames;
-            memset(target + (size_t)done * 2, 0, (size_t)count * 2 * sizeof(int16_t));
+            memset(instrumental + (size_t)done * 2, 0, (size_t)count * 2 * sizeof(int16_t));
+
+            if (vocals)
+                memset(vocals + (size_t)done * 2, 0, (size_t)count * 2 * sizeof(int16_t));
+
             done += count;
             silenceFrames -= count;
             continue;
@@ -445,7 +490,10 @@ bool AudioEngine::fillBuffer(int index)
         if (frames > chunk)
             frames = chunk;
 
-        downmix(target + (size_t)done * 2, scratch, frames, inputChannels);
+        // One decode fills both stereo pairs, so the two channels stay in
+        // lockstep and the file is never decoded a second time
+        splitAudio(scratch, frames, inputChannels, instrumental + (size_t)done * 2,
+                   vocals ? vocals + (size_t)done * 2 : nullptr);
         done += frames;
         positionFrames += frames;
     }
@@ -454,6 +502,9 @@ bool AudioEngine::fillBuffer(int index)
         return false;
 
     waveBufs[index].nsamples = done;
+
+    if (dualChannel)
+        vocalsWaveBufs[index].nsamples = done;
 
 #ifdef P3DS_DIAG
     uint64_t finished = svcGetSystemTick();
@@ -464,6 +515,9 @@ bool AudioEngine::fillBuffer(int index)
         maxFillTicks = elapsed;
 
     fillCalls++;
+
+    if (dualChannel)
+        vocalsFillCalls++;
 
     if (lastFillTick)
     {
@@ -506,8 +560,14 @@ void AudioEngine::decodeThread(void *argument)
                     break;
 
                 ndspWaveBuf *waveBuf = &engine->waveBufs[i];
+                ndspWaveBuf *vocalsWaveBuf = &engine->vocalsWaveBufs[i];
 
+                // Each pair is only refilled once both halves are done, so
+                // the channels cannot drift apart
                 if (waveBuf->status != NDSP_WBUF_DONE)
+                    continue;
+
+                if (engine->dualChannel && vocalsWaveBuf->status != NDSP_WBUF_DONE)
                     continue;
 
                 if (!engine->fillBuffer(i))
@@ -521,7 +581,14 @@ void AudioEngine::decodeThread(void *argument)
                 }
 
                 DSP_FlushDataCache(waveBuf->data_pcm16, (size_t)waveBuf->nsamples * 2 * sizeof(int16_t));
+
+                if (engine->dualChannel)
+                    DSP_FlushDataCache(vocalsWaveBuf->data_pcm16, (size_t)vocalsWaveBuf->nsamples * 2 * sizeof(int16_t));
+
                 ndspChnWaveBufAdd(0, waveBuf);
+
+                if (engine->dualChannel)
+                    ndspChnWaveBufAdd(1, vocalsWaveBuf);
             }
         }
 
@@ -552,6 +619,7 @@ void AudioEngine::pause()
     if (playing && !paused)
     {
         ndspChnSetPaused(0, true);
+        ndspChnSetPaused(1, true);
         paused = true;
     }
 
@@ -568,6 +636,7 @@ void AudioEngine::resume()
     if (playing && paused)
     {
         ndspChnSetPaused(0, false);
+        ndspChnSetPaused(1, false);
         paused = false;
     }
 

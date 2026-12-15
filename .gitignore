@@ -16,6 +16,9 @@ tools/.cache/
 build-tests/
 build-tests-container/
 
+# Emulator test runs: dumps, frame captures, videos, run reports
+test-artifacts/
+
 # The headers extracted for the editor
 .devkitpro/
 
@@ -24,3 +27,6 @@ build-tests-container/
 
 # dump files
 *.dmp
+# uv-managed python env for tools/
+.venv/
+__pycache__/

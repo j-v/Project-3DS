@@ -14,13 +14,20 @@ charts and music.
 
 ## Building
 
-The script needs [Docker](https://www.docker.com/). 
+The script needs [Docker](https://www.docker.com/). It runs the devkitPro
+container via `3dst dkp` — from this project's uv environment
+(`uv sync` provisions threeds-tools from `pyproject.toml`), or from
+your PATH if uv is unavailable.
+With neither available it falls back to the deprecated manual-docker
+script `tools/docker-build.sh` until threeds-tools is published.
 
 ```sh
 ./build.sh
 ```
 
-The script downloads `devkitpro/devkitarm:latest` Docker image if it is missing, and it can be changed with the `DKP_IMAGE` environment variable. 
+The script downloads the devkitPro image pinned in `3dst.toml` if it is
+missing, and a different image can be forced with the `DKP_IMAGE`
+environment variable.
 
 `./build.sh cia` downloads `makerom` and builds a `cia` file. The Home Menu
 banner in `assets/banner.bnr` is included by default; set
@@ -28,7 +35,7 @@ banner in `assets/banner.bnr` is included by default; set
 
 ### Editor
 
-Extract devkitpro headers from the Docker container and configure VSCode intellisense to read them:
+Extract devkitpro headers from the devkitPro container (via `3dst dkp run`) and configure VSCode intellisense to read them:
 
 ```sh
 ./tools/setup-intellisense.sh

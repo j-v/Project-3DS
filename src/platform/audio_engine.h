@@ -30,9 +30,12 @@ namespace p3ds {
  * no conversion step is needed and no intermediate files are written. The
  * decoding runs on its own thread, and the DSP does the resampling.
  *
- * The OGG files of the game are quadraphonic, while the DSP plays stereo, so
- * the channels are mixed down while they are decoded: the first and third
- * channels form the left one and the second and fourth form the right one.
+ * The OGG files of the game are quadraphonic: the first stereo pair holds the
+ * instrumental and the second one holds the vocals. Each pair is sent to its
+ * own DSP channel, and the hardware mixer sums them, so the separation is
+ * kept and only the DSP does the final saturation. Stereo files are the
+ * fallback and feed the first channel alone; any other channel count is
+ * refused.
  */
 class AudioEngine
 {
@@ -98,8 +101,8 @@ private:
     static const int BufferMilliseconds = 120;
     static const int ThreadStackSize = 64 * 1024;
 
-    /** The most channels a file may have before it is refused. */
-    static const int MaxInputChannels = 8;
+    /** The most channels a supported file has (quadraphonic). */
+    static const int MaxInputChannels = 4;
 
     /** The highest sample rate the buffers are sized for. */
     static const int MaxSampleRate = 96000;
@@ -120,13 +123,16 @@ private:
     bool lockReady = false;
 
     int16_t *buffer = nullptr;
+    int16_t *vocalsBuffer = nullptr;
     int16_t *scratch = nullptr;
     ndspWaveBuf waveBufs[BufferCount];
+    ndspWaveBuf vocalsWaveBufs[BufferCount];
 
     uint32_t bufferCapacityFrames = 0;
     uint32_t framesPerBuffer = 0;
     uint32_t sampleRate = 44100;
     int inputChannels = 2;
+    bool dualChannel = false; // Will normally be true unless audio file does not separate vox and instruments
 
     uint64_t positionFrames = 0;
     uint64_t lagFrames = 0;
@@ -136,11 +142,17 @@ private:
     bool playing = false;
     bool paused = false;
 
+    // The diagnostic mute switch is a gain of zero on one of the two pairs,
+    // so a separation run keeps the queueing and its timing unchanged
+    bool muteInstrumental = false;
+    bool muteVocals = false;
+
 #ifdef P3DS_DIAG
     /** How long the decoding of the buffers took, to spot starvation. */
     uint64_t fillTicks = 0;
     uint64_t maxFillTicks = 0;
     uint32_t fillCalls = 0;
+    uint32_t vocalsFillCalls = 0;
 
     /**
      * The time between two finished buffers, which is the rate at which the
