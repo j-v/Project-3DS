@@ -12,7 +12,7 @@ BUILD    := build-tests
 TARGET   := p3ds-tests
 
 CXX      ?= c++
-CXXFLAGS := -std=gnu++11 -Wall -Wextra -O2 -g \
+CXXFLAGS := -std=gnu++11 -Wall -Wextra -O2 -g -MMD -MP \
             -I. -Isrc -Isrc/core -Itests \
             -DP3DS_SOURCE_DIR=\"$(CURDIR)\"
 LDFLAGS  :=
@@ -22,6 +22,7 @@ TEST_SOURCES := $(wildcard tests/*.cpp)
 
 SOURCES := $(CORE_SOURCES) $(TEST_SOURCES)
 OBJECTS := $(patsubst %.cpp,$(BUILD)/%.o,$(notdir $(SOURCES)))
+DEPS    := $(OBJECTS:.o=.d)
 
 VPATH := src/core:tests
 
@@ -45,3 +46,7 @@ test: $(BUILD)/$(TARGET)
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD)
+
+# The header dependencies the objects wrote with -MMD, so a header change
+# rebuilds everything that includes it
+-include $(DEPS)

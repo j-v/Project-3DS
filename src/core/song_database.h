@@ -16,6 +16,7 @@
 #ifndef P3DS_DATABASE_H
 #define P3DS_DATABASE_H
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,8 +27,13 @@ namespace p3ds {
 /** The number of difficulties. */
 constexpr int DifficultyCount = 5;
 
-/** The number of songs the database can hold. */
-constexpr int MaxSongs = 1000;
+/**
+ * The highest song ID the database accepts.
+ *
+ * Song IDs are zero-padded and were three digits in the older games, but
+ * mods use four digits as well (for example pv_2739).
+ */
+constexpr int MaxSongId = 999999;
 
 /** Everything the game knows about one song. */
 struct SongData
@@ -77,8 +83,7 @@ public:
     /** The song IDs of a difficulty, in list order. */
     const std::vector<std::string> &charts(int difficulty) const { return chartList[difficulty]; }
 
-    SongData &song(int id) { return songs[id]; }
-    const SongData &song(int id) const { return songs[id]; }
+    SongData &song(int id);
 
     /** The tag scores.txt uses for a difficulty. */
     static const char *difficultyTag(int difficulty);
@@ -96,7 +101,7 @@ public:
     static uint8_t calculateRank(const Results &results, int difficulty, bool fail);
 
 private:
-    SongData songs[MaxSongs];
+    std::map<int, SongData> songs;
     std::vector<std::string> chartList[DifficultyCount];
 };
 

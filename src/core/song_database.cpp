@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace p3ds {
 
@@ -131,6 +132,69 @@ static bool parseLevel(const std::string &value, uint32_t &level)
     return true;
 }
 
+/**
+ * Parses the "pv_" prefix and the numeric song ID at the start of the text.
+ *
+ * Every file uses the same ID spelling, so both the chart names and the text
+ * files go through here. The ID must have at least three digits, which keeps
+ * the zero-padded three-digit names and allows the longer IDs that newer
+ * charts use (for example pv_2739).
+ *
+ * Returns the position just past the digits, so the caller can read the
+ * suffix that follows, or 0 when the text has no valid ID.
+ */
+static size_t parseSongId(const std::string &text, int &id)
+{
+    if (text.length() < 6 || text.compare(0, 3, "pv_") != 0)
+        return 0;
+
+    int value = 0;
+    size_t pos = 3;
+
+    while (pos < text.length() && text[pos] >= '0' && text[pos] <= '9')
+    {
+        int digit = text[pos] - '0';
+
+        // Reject an ID that would not fit instead of letting the value wrap
+        if (value > (MaxSongId - digit) / 10)
+            return 0;
+
+        value = value * 10 + digit;
+        pos++;
+    }
+
+    if (pos < 6)
+        return 0;
+
+    id = value;
+    return pos;
+}
+
+/**
+ * Calls the handler with the ID and the text after the dot of every
+ * "pv_<id>.<field>" line in a database or scores file.
+ */
+template <typename Handler>
+static void forEachSongLine(const std::string &text, Handler handler)
+{
+    size_t pos = 0;
+
+    while (pos < text.size())
+    {
+        size_t end = text.find('\n', pos);
+        std::string line = (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
+        pos = (end == std::string::npos) ? text.size() : end + 1;
+
+        int id = 0;
+        size_t rest = parseSongId(line, id);
+
+        if (rest == 0 || rest + 1 >= line.length() || line[rest] != '.')
+            continue;
+
+        handler(id, line.substr(rest + 1));
+    }
+}
+
 /** Compares two song names using the priority table. */
 static bool nameLess(const std::string &nameA, const std::string &nameB)
 {
@@ -163,13 +227,26 @@ static bool nameLess(const std::string &nameA, const std::string &nameB)
 
 SongDatabase::SongDatabase()
 {
-    // Assign default song names as fallbacks
-    for (int i = 0; i < MaxSongs; i++)
+    // Songs are created on first use, so only the IDs that are mentioned by a
+    // chart or a database file take up space
+}
+
+SongData &SongDatabase::song(int id)
+{
+    std::map<int, SongData>::iterator it = songs.find(id);
+
+    if (it == songs.end())
     {
+        it = songs.insert(std::make_pair(id, SongData())).first;
+
+        // Give a song without database information the fallback name it had
+        // when all entries were created up front, e.g. pv_003 or pv_2739
         char name[16];
-        snprintf(name, sizeof(name), "pv_%03d", i);
-        songs[i].name = name;
+        snprintf(name, sizeof(name), "pv_%03d", id);
+        it->second.name = name;
     }
+
+    return it->second;
 }
 
 const char *SongDatabase::difficultyTag(int difficulty)
@@ -215,39 +292,20 @@ uint8_t SongDatabase::calculateRank(const Results &results, int difficulty, bool
 
 void SongDatabase::parseDatabaseText(const std::string &text)
 {
-    size_t pos = 0;
-
-    while (pos < text.size())
+    forEachSongLine(text, [this](int id, const std::string &key)
     {
-        size_t end = text.find('\n', pos);
-        std::string line = (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
-        pos = (end == std::string::npos) ? text.size() : end + 1;
-
-        // Every line starts with the song's ID, followed by the field
-        if (line.length() < 8 || line.substr(0, 3) != "pv_" || line[6] != '.')
-            continue;
-
-        if (line[3] < '0' || line[3] > '9' || line[4] < '0' || line[4] > '9' ||
-            line[5] < '0' || line[5] > '9')
-            continue;
-
-        int id = (line[3] - '0') * 100 + (line[4] - '0') * 10 + (line[5] - '0');
-
-        if (id < 0 || id >= MaxSongs)
-            continue;
-
-        std::string key = line.substr(7);
+        SongData &data = song(id);
 
         if (key.compare(0, 13, "song_name_en=") == 0)
         {
             // Set a song name from the database
-            songs[id].name = tidyString(key.substr(13));
+            data.name = tidyString(key.substr(13));
         }
         else if (key.compare(0, 9, "lyric_en.") == 0)
         {
             // Set a song lyric from the database
             if (key.length() < 13 || key[12] != '=')
-                continue;
+                return;
 
             int index = 0;
             for (int i = 9; i < 12; i++)
@@ -261,9 +319,9 @@ void SongDatabase::parseDatabaseText(const std::string &text)
             }
 
             if (index < 0)
-                continue;
+                return;
 
-            std::vector<std::string> &lyrics = songs[id].lyrics;
+            std::vector<std::string> &lyrics = data.lyrics;
 
             if ((size_t)index >= lyrics.size())
                 lyrics.resize(index + 1);
@@ -279,13 +337,13 @@ void SongDatabase::parseDatabaseText(const std::string &text)
             size_t dot = key.find('.', 11);
 
             if (dot == std::string::npos)
-                continue;
+                return;
 
             std::string mode = key.substr(11, dot - 11);
             std::string rest = key.substr(dot + 1);
 
             if (rest.compare(0, 7, "0.level") != 0 && rest.compare(0, 7, "1.level") != 0)
-                continue;
+                return;
 
             int difficulty = -1;
 
@@ -299,63 +357,43 @@ void SongDatabase::parseDatabaseText(const std::string &text)
             }
 
             if (difficulty < 0)
-                continue;
+                return;
 
             size_t equals = key.find('=', 11);
 
             if (equals == std::string::npos)
-                continue;
+                return;
 
             uint32_t level = 0;
 
             if (!parseLevel(key.substr(equals + 1), level))
-                continue;
-
-            SongData &song = songs[id];
+                return;
 
             // A zero level in another database file must not erase a real one
-            if (level != 0 || song.difficulties[difficulty] == 0)
-                song.difficulties[difficulty] = level;
+            if (level != 0 || data.difficulties[difficulty] == 0)
+                data.difficulties[difficulty] = level;
         }
-    }
+    });
 }
 
 void SongDatabase::parseScoresText(const std::string &text)
 {
-    size_t pos = 0;
-
-    while (pos < text.size())
+    forEachSongLine(text, [this](int id, const std::string &key)
     {
-        size_t end = text.find('\n', pos);
-        std::string line = (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
-        pos = (end == std::string::npos) ? text.size() : end + 1;
-
-        if (line.length() < 8 || line.substr(0, 3) != "pv_" || line[6] != '.')
-            continue;
-
-        if (line[3] < '0' || line[3] > '9' || line[4] < '0' || line[4] > '9' ||
-            line[5] < '0' || line[5] > '9')
-            continue;
-
-        int id = (line[3] - '0') * 100 + (line[4] - '0') * 10 + (line[5] - '0');
-
-        if (id < 0 || id >= MaxSongs)
-            continue;
-
         // The field name is between the last dot and the equals sign
-        size_t equals = line.find('=', 7);
+        size_t equals = key.find('=');
 
         if (equals == std::string::npos)
-            continue;
+            return;
 
-        size_t dot = line.rfind('.', equals);
+        size_t dot = key.rfind('.', equals);
 
-        if (dot == std::string::npos || dot < 7)
-            continue;
+        if (dot == std::string::npos)
+            return;
 
-        std::string tag = line.substr(7, dot - 7 + 1);
-        std::string field = line.substr(dot + 1, equals - dot - 1);
-        std::string value = line.substr(equals + 1);
+        std::string tag = key.substr(0, dot + 1);
+        std::string field = key.substr(dot + 1, equals - dot - 1);
+        std::string value = key.substr(equals + 1);
 
         int difficulty = -1;
 
@@ -369,46 +407,53 @@ void SongDatabase::parseScoresText(const std::string &text)
         }
 
         if (difficulty < 0)
-            continue;
+            return;
+
+        SongData &data = song(id);
 
         if (field == "score")
-            songs[id].scores[difficulty] = (uint32_t)strtoul(value.c_str(), nullptr, 10);
+            data.scores[difficulty] = (uint32_t)strtoul(value.c_str(), nullptr, 10);
         else if (field == "clear")
-            songs[id].clears[difficulty] = (float)strtod(value.c_str(), nullptr);
+            data.clears[difficulty] = (float)strtod(value.c_str(), nullptr);
         else if (field == "rank")
-            songs[id].ranks[difficulty] = (uint8_t)strtoul(value.c_str(), nullptr, 10);
-    }
+            data.ranks[difficulty] = (uint8_t)strtoul(value.c_str(), nullptr, 10);
+    });
 }
 
 std::string SongDatabase::serializeScores() const
 {
     std::string out;
 
-    for (int i = 0; i < MaxSongs; i++)
+    // The map keeps the entries in ID order, so the output keeps the same
+    // ascending layout the fixed table used to produce
+    for (const auto &entry : songs)
     {
+        int id = entry.first;
+        const SongData &data = entry.second;
+
         for (int diff = 0; diff < DifficultyCount; diff++)
         {
             char line[64];
 
             // Add an entry for each non-zero score value
-            if (songs[i].scores[diff])
+            if (data.scores[diff])
             {
-                snprintf(line, sizeof(line), "pv_%03d.%sscore=%lu\n", i, difficultyTags[diff],
-                         (unsigned long)songs[i].scores[diff]);
+                snprintf(line, sizeof(line), "pv_%03d.%sscore=%lu\n", id, difficultyTags[diff],
+                         (unsigned long)data.scores[diff]);
                 out += line;
             }
 
-            if (songs[i].clears[diff])
+            if (data.clears[diff])
             {
-                snprintf(line, sizeof(line), "pv_%03d.%sclear=%.02f\n", i, difficultyTags[diff],
-                         (double)songs[i].clears[diff]);
+                snprintf(line, sizeof(line), "pv_%03d.%sclear=%.02f\n", id, difficultyTags[diff],
+                         (double)data.clears[diff]);
                 out += line;
             }
 
-            if (songs[i].ranks[diff])
+            if (data.ranks[diff])
             {
-                snprintf(line, sizeof(line), "pv_%03d.%srank=%u\n", i, difficultyTags[diff],
-                         (unsigned int)songs[i].ranks[diff]);
+                snprintf(line, sizeof(line), "pv_%03d.%srank=%u\n", id, difficultyTags[diff],
+                         (unsigned int)data.ranks[diff]);
                 out += line;
             }
         }
@@ -419,18 +464,18 @@ std::string SongDatabase::serializeScores() const
 
 void SongDatabase::addChartFileName(const std::string &name)
 {
-    if (name.length() <= 6 || name.substr(0, 3) != "pv_")
-        return;
+    int id = 0;
+    size_t suffix = parseSongId(name, id);
 
-    if (name[3] < '0' || name[3] > '9' || name[4] < '0' || name[4] > '9' ||
-        name[5] < '0' || name[5] > '9')
+    if (suffix == 0)
         return;
 
     for (int i = 0; i < DifficultyCount; i++)
     {
-        if (name.substr(6) == chartEnds[i])
+        if (name.substr(suffix) == chartEnds[i])
         {
-            chartList[i].push_back(name.substr(3, 3));
+            chartList[i].push_back(name.substr(3, suffix - 3));
+            song(id);
             break;
         }
     }
@@ -444,15 +489,15 @@ void SongDatabase::sortCharts(bool alphabetical)
         std::stable_sort(chartList[i].begin(), chartList[i].end(),
                          [this, i, alphabetical](const std::string &a, const std::string &b)
         {
-            uint32_t diffA = songs[atoi(a.c_str())].difficulties[i];
-            uint32_t diffB = songs[atoi(b.c_str())].difficulties[i];
+            const SongData &dataA = song(atoi(a.c_str()));
+            const SongData &dataB = song(atoi(b.c_str()));
 
             // Sort alphabetically in alphabetical mode, or as a fallback if difficulties match
-            if (alphabetical || diffA == diffB)
-                return nameLess(songs[atoi(a.c_str())].name, songs[atoi(b.c_str())].name);
+            if (alphabetical || dataA.difficulties[i] == dataB.difficulties[i])
+                return nameLess(dataA.name, dataB.name);
 
             // Sort the songs based on difficulty level
-            return diffA < diffB;
+            return dataA.difficulties[i] < dataB.difficulties[i];
         });
     }
 }
